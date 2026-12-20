@@ -350,40 +350,202 @@ function parseRuleLine(line) {
   return { type, value };
 }
 
-async function fetchAndMerge(sources) {
-  const seen = new Set();
+const SOURCE_CACHE_PREFIX = "source_cache:";
+const SYNC_STATUS_KEY = "sync_status";
+const SYNC_HISTORY_LIMIT = 20;
+const FETCH_TIMEOUT_MS = 15000;
+
+function hashUrl(url) {
+  let h = 2166136261;
+  for (let i = 0; i < url.length; i++) {
+    h ^= url.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0).toString(16).padStart(8, "0");
+}
+
+function ruleKey(rule) {
+  return rule.type + ":" + rule.value;
+}
+
+function diffRules(oldRules, newRules) {
+  const oldSet = new Set(oldRules.map(ruleKey));
+  const newSet = new Set(newRules.map(ruleKey));
+  let added = 0;
+  let removed = 0;
+  for (const k of newSet) {
+    if (!oldSet.has(k)) added++;
+  }
+  for (const k of oldSet) {
+    if (!newSet.has(k)) removed++;
+  }
+  return { added, removed };
+}
+
+async function loadSyncStatus(kv) {
+  const raw = await kv.get(SYNC_STATUS_KEY);
+  if (!raw) return { sources: {}, groups: {}, history: [] };
+  try {
+    const data = JSON.parse(raw);
+    return {
+      sources: data && data.sources && typeof data.sources === "object" ? data.sources : {},
+      groups: data && data.groups && typeof data.groups === "object" ? data.groups : {},
+      history: data && Array.isArray(data.history) ? data.history : [],
+    };
+  } catch {
+    return { sources: {}, groups: {}, history: [] };
+  }
+}
+
+async function saveSyncStatus(kv, status) {
+  if (status.history.length > SYNC_HISTORY_LIMIT) {
+    status.history = status.history.slice(-SYNC_HISTORY_LIMIT);
+  }
+  await kv.put(SYNC_STATUS_KEY, JSON.stringify(status));
+}
+
+async function loadSourceSnapshot(kv, url) {
+  const raw = await kv.get(SOURCE_CACHE_PREFIX + hashUrl(url));
+  if (!raw) return null;
+  try {
+    const snap = JSON.parse(raw);
+    if (!snap || !Array.isArray(snap.rules)) return null;
+    const rules = snap.rules
+      .filter(
+        (r) =>
+          r &&
+          typeof r === "object" &&
+          RULE_TYPE_SET.has(r.type) &&
+          typeof r.value === "string" &&
+          r.value.trim()
+      )
+      .map((r) => ({ type: r.type, value: r.value.trim() }));
+    if (rules.length === 0) return null;
+    return { url, savedAt: Number(snap.savedAt) || 0, rules };
+  } catch {
+    return null;
+  }
+}
+
+async function saveSourceSnapshot(kv, url, rules, savedAt) {
+  await kv.put(
+    SOURCE_CACHE_PREFIX + hashUrl(url),
+    JSON.stringify({ url, savedAt, rules })
+  );
+}
+
+function parseSourceText(text) {
   const rules = [];
+  const seen = new Set();
   let skipped = 0;
 
-  for (const url of sources) {
-    try {
-      const res = await fetch(url);
-      if (!res.ok) {
-        skipped++;
-        continue;
-      }
-      const text = await res.text();
-      for (const line of text.split("\n")) {
-        const rule = parseRuleLine(line);
-        if (!rule) {
-          skipped++;
-          continue;
-        }
-        const key = rule.type + ":" + rule.value;
-        if (!seen.has(key)) {
-          seen.add(key);
-          rules.push(rule);
-        }
-      }
-    } catch {
+  for (const line of String(text || "").split("\n")) {
+    const raw = normalizeRuleLine(line);
+    if (!raw) continue;
+    const rule = parseRuleLine(raw);
+    if (!rule) {
       skipped++;
+      continue;
+    }
+    const key = ruleKey(rule);
+    if (!seen.has(key)) {
+      seen.add(key);
+      rules.push(rule);
     }
   }
 
   return { rules, skipped };
 }
 
-async function syncMergeRules(kv, key = MERGE_KEY) {
+async function fetchAndMerge(kv, sources, now = Date.now()) {
+  const seen = new Set();
+  const rules = [];
+  const sourceResults = [];
+  let skipped = 0;
+
+  for (const url of sources) {
+    const prev = await loadSourceSnapshot(kv, url);
+    let fetched = null;
+    let error = "";
+
+    try {
+      const res = await fetch(url, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
+      if (!res.ok) {
+        error = `HTTP ${res.status}`;
+      } else {
+        const parsed = parseSourceText(await res.text());
+        if (parsed.rules.length === 0) {
+          error = "内容为空或无可解析规则";
+        } else {
+          fetched = parsed;
+        }
+      }
+    } catch (err) {
+      error = String((err && err.message) || err || "fetch failed");
+    }
+
+    let entry;
+    if (fetched) {
+      const diff = prev
+        ? diffRules(prev.rules, fetched.rules)
+        : { added: fetched.rules.length, removed: 0 };
+      await saveSourceSnapshot(kv, url, fetched.rules, now);
+      entry = {
+        url,
+        status: "ok",
+        lastAttempt: now,
+        lastSuccess: now,
+        count: fetched.rules.length,
+        skipped: fetched.skipped,
+        error: "",
+        fromSnapshot: false,
+        snapshotAt: 0,
+        diff,
+      };
+      skipped += fetched.skipped;
+    } else if (prev) {
+      entry = {
+        url,
+        status: "fallback",
+        lastAttempt: now,
+        lastSuccess: prev.savedAt,
+        count: prev.rules.length,
+        skipped: 0,
+        error,
+        fromSnapshot: true,
+        snapshotAt: prev.savedAt,
+        diff: { added: 0, removed: 0 },
+      };
+    } else {
+      entry = {
+        url,
+        status: "failed",
+        lastAttempt: now,
+        lastSuccess: 0,
+        count: 0,
+        skipped: 0,
+        error,
+        fromSnapshot: false,
+        snapshotAt: 0,
+        diff: { added: 0, removed: 0 },
+      };
+    }
+
+    const effectiveRules = fetched ? fetched.rules : prev ? prev.rules : [];
+    for (const rule of effectiveRules) {
+      const key = ruleKey(rule);
+      if (!seen.has(key)) {
+        seen.add(key);
+        rules.push(rule);
+      }
+    }
+    sourceResults.push(entry);
+  }
+
+  return { rules, skipped, sourceResults };
+}
+
+async function syncMergeRules(kv, key = MERGE_KEY, trigger = "manual") {
   const current = await loadRules(kv);
   const config = findGroupByKey(current, key);
   if (!config) return { error: `组「${key}」不存在` };
@@ -391,10 +553,56 @@ async function syncMergeRules(kv, key = MERGE_KEY) {
     return { error: `组「${key}」不是合并组` };
   }
   const sources = config.sources || [];
-  const result = await fetchAndMerge(sources);
-  config.rules = result.rules;
+  const oldRules = config.rules || [];
+  const now = Date.now();
+  const result = await fetchAndMerge(kv, sources, now);
+
+  let preserved = false;
+  let reason = "";
+  if (sources.length === 0) {
+    preserved = true;
+    reason = "没有订阅源";
+  } else if (result.rules.length === 0 && oldRules.length > 0) {
+    preserved = true;
+    reason = "全部源失败且无可用快照";
+  }
+
+  if (!preserved) {
+    config.rules = result.rules;
+  }
   const saved = await saveRules(kv, current);
-  return { ...result, data: saved };
+  const changes = preserved ? { added: 0, removed: 0 } : diffRules(oldRules, result.rules);
+  const okCount = result.sourceResults.filter((s) => s.status === "ok").length;
+  const fallbackCount = result.sourceResults.filter((s) => s.status === "fallback").length;
+  const failedCount = result.sourceResults.filter((s) => s.status === "failed").length;
+  const total = preserved ? oldRules.length : result.rules.length;
+
+  const groupStatus = {
+    lastSync: now,
+    trigger,
+    total,
+    sources: sources.length,
+    ok: okCount,
+    fallback: fallbackCount,
+    failed: failedCount,
+    preserved,
+    reason,
+    changes,
+  };
+
+  const status = await loadSyncStatus(kv);
+  for (const item of result.sourceResults) {
+    status.sources[item.url] = item;
+  }
+  status.groups[key] = groupStatus;
+  status.history.push({
+    time: now,
+    trigger,
+    groups: [{ key, total, ok: okCount, fallback: fallbackCount, failed: failedCount, preserved, changes }],
+  });
+  await saveSyncStatus(kv, status);
+
+  return { ...result, total, changes, preserved, reason, groupStatus, data: saved };
 }
 
 async function syncAllMergeRules(kv) {
@@ -407,13 +615,23 @@ async function syncAllMergeRules(kv) {
   for (const key of keys) {
     const config = findGroupByKey(current, key);
     if (!config) continue;
-    const sources = config.sources || [];
-    const result = await fetchAndMerge(sources);
-    config.rules = result.rules;
-    results.push({ key, total: result.rules.length, skipped: result.skipped });
+    const r = await syncMergeRules(kv, key, "cron");
+    if (r.error) {
+      results.push({ key, error: r.error });
+      continue;
+    }
+    results.push({
+      key,
+      total: r.total,
+      skipped: r.skipped,
+      ok: r.groupStatus.ok,
+      fallback: r.groupStatus.fallback,
+      failed: r.groupStatus.failed,
+      preserved: r.preserved,
+      changes: r.changes,
+    });
   }
-  const saved = await saveRules(kv, current);
-  return { results, data: saved };
+  return { results };
 }
 
 function getCookie(request, name) {
@@ -607,6 +825,12 @@ button{border:1px solid #d6dce6;background:#fff;border-radius:9px;padding:9px 13
 textarea.txt{width:100%;font-family:ui-monospace,monospace;font-size:13px;border:1px solid #ccd3df;border-radius:8px;padding:10px;line-height:1.6}
 .gstatus{min-height:20px;color:#087443}
 .small{font-size:13px;color:#687386}
+.syncsum{font-size:13px;color:#687386;background:#f6f8fb;border:1px solid #e2e7ef;border-radius:8px;padding:8px 10px;margin-top:10px;line-height:1.6}
+.sbadge{font-size:12px;padding:2px 6px;border-radius:6px;flex-shrink:0;max-width:45%;white-space:normal;word-break:break-all;line-height:1.5}
+.sbadge.ok{background:#e7f6ec;color:#1a7f37}
+.sbadge.warn{background:#fff4e5;color:#9a6700}
+.sbadge.err{background:#fdecec;color:#c62828}
+.sbadge.none{background:#f0f2f5;color:#687386}
 .urls{display:grid;gap:8px}
 .url{background:#f6f8fb;border:1px solid #e2e7ef;border-radius:8px;padding:8px 10px;display:flex;flex-direction:column;gap:6px}
 .url .urlrow{display:flex;align-items:center;gap:8px}
@@ -726,6 +950,7 @@ textarea.txt{width:100%;font-family:ui-monospace,monospace;font-size:13px;border
 
 <script>
 let data=null;
+let syncStatus=null;
 
 const DEFAULT_KEYS=["proxy","direct","reject","merge"];
 const GROUPS=[
@@ -801,6 +1026,38 @@ function hourNote(key){
   return "";
 }
 
+function fmtTime(ts){
+  if(!ts) return "";
+  const d=new Date(ts);
+  const p=n=>String(n).padStart(2,"0");
+  return d.getFullYear()+"-"+p(d.getMonth()+1)+"-"+p(d.getDate())+" "+p(d.getHours())+":"+p(d.getMinutes());
+}
+
+function sourceStatusText(st){
+  if(!st) return {cls:"none",text:"未同步"};
+  if(st.status==="ok"){
+    let t="正常 · "+st.count+" 条";
+    if(st.diff&&(st.diff.added||st.diff.removed)) t+="（+"+st.diff.added+" / -"+st.diff.removed+"）";
+    if(st.lastSuccess) t+=" · "+fmtTime(st.lastSuccess);
+    return {cls:"ok",text:t};
+  }
+  if(st.status==="fallback"){
+    return {cls:"warn",text:"拉取失败，沿用快照 · "+st.count+" 条 · 快照 "+fmtTime(st.snapshotAt)+" · "+(st.error||"未知错误")};
+  }
+  return {cls:"err",text:"拉取失败："+(st.error||"未知错误")};
+}
+
+function groupStatusText(gs){
+  if(!gs) return "尚未同步";
+  let t="上次同步 "+fmtTime(gs.lastSync)+"（"+(gs.trigger==="cron"?"自动":"手动")+"）· 共 "+gs.total+" 条";
+  if(gs.changes&&(gs.changes.added||gs.changes.removed)){
+    t+=" · 新增 "+gs.changes.added+" / 删除 "+gs.changes.removed;
+  }
+  t+=" · 源：正常 "+gs.ok+" / 快照 "+gs.fallback+" / 失败 "+gs.failed;
+  if(gs.preserved) t+=" · 未覆盖旧规则（"+(gs.reason||"全部源失败")+"）";
+  return t;
+}
+
 function render(){
   renderTabs();
 
@@ -861,6 +1118,7 @@ function render(){
       '<input id="merge-source-input" placeholder="https://raw.githubusercontent.com/xxx/xx.list">'+
       '<button class="primary" data-act="addsource" data-group="'+activeTab+'">添加订阅源</button>'+
       '</div>'+
+      '<div class="syncsum" id="merge-summary">'+escapeHtml(groupStatusText(syncStatus&&syncStatus.groups?syncStatus.groups[activeTab]:null))+'</div>'+
       '<div id="merge-sources" style="margin-top:12px"></div>'+
       '<div class="gstatus" id="gstatus-'+activeTab+'" style="margin-top:8px"></div>'
     :
@@ -884,8 +1142,11 @@ function render(){
       sources.forEach((url,index)=>{
         const item=document.createElement("div");
         item.className="rule";
+        const st=syncStatus&&syncStatus.sources?syncStatus.sources[url]:null;
+        const badge=sourceStatusText(st);
         item.innerHTML=
           '<span class="rtext">'+escapeHtml(url)+'</span>'+
+          '<span class="sbadge '+badge.cls+'" title="'+escapeAttr(badge.text)+'">'+escapeHtml(badge.text)+'</span>'+
           '<button class="danger" data-act="delsource" data-group="'+activeTab+'" data-index="'+index+'">删除</button>';
         list.appendChild(item);
       });
@@ -1101,20 +1362,50 @@ function delSource(index){
   if(st) st.textContent="已删除订阅源，记得点「保存全部」生效";
 }
 
+async function fetchSyncStatus(){
+  try{
+    const res=await api("/api/sync-status");
+    if(!res.ok) return null;
+    return await res.json();
+  }catch{
+    return null;
+  }
+}
+
 async function syncmerge(){
   const cfg=groupConfig(activeTab);
   if(!cfg||groupType(activeTab)!=="merge") return;
-  const status=document.getElementById("gstatus-"+activeTab);
+  const key=activeTab;
+  const status=document.getElementById("gstatus-"+key);
   status.textContent="正在同步…";
   const res=await api("/api/merge/sync",{
     method:"POST",
     headers:{"content-type":"application/json"},
-    body:JSON.stringify({key:activeTab})
+    body:JSON.stringify({key:key})
   });
   const result=await res.json();
+  if(result.error){
+    status.textContent="同步失败："+result.error;
+    return;
+  }
   data=result.data;
-  status.textContent="同步完成：合并 "+result.total+" 条，跳过无效行 "+result.skipped+"，每日 04:00 自动更新";
+  syncStatus=await fetchSyncStatus();
   render();
+  const st=document.getElementById("gstatus-"+key);
+  if(st){
+    let msg="同步完成：合并 "+result.total+" 条";
+    if(result.changes&&(result.changes.added||result.changes.removed)){
+      msg+="（新增 "+result.changes.added+" / 删除 "+result.changes.removed+"）";
+    }
+    msg+="，无效行 "+result.skipped+" 条";
+    if(result.preserved) msg+="；未覆盖旧规则："+(result.reason||"全部源失败");
+    const bad=(result.sources||[]).filter(s=>s.status!=="ok");
+    if(bad.length){
+      msg+="；异常源 "+bad.length+" 个（"+(result.groupStatus.fallback?"沿用快照 "+result.groupStatus.fallback+" 个、":"")+"失败 "+(result.groupStatus.failed||0)+" 个）";
+    }
+    msg+="。每日 04:00 自动更新";
+    st.textContent=msg;
+  }
 }
 
 function addRule(group){
@@ -1363,6 +1654,7 @@ async function delGroup(key){
 async function load(){
   const res=await api("/api/rules");
   data=await res.json();
+  syncStatus=await fetchSyncStatus();
   render();
 }
 
@@ -1544,9 +1836,26 @@ export default {
         const body = await request.json();
         if (typeof body.key === "string" && body.key.trim()) key = body.key.trim();
       } catch {}
-      const result = await syncMergeRules(kv, key);
+      const result = await syncMergeRules(kv, key, "manual");
       if (result.error) return json({ error: result.error }, 400);
-      return json({ ok: true, skipped: result.skipped, total: result.rules.length, data: result.data });
+      return json({
+        ok: true,
+        skipped: result.skipped,
+        total: result.total,
+        changes: result.changes,
+        preserved: result.preserved,
+        reason: result.reason,
+        sources: result.sourceResults,
+        groupStatus: result.groupStatus,
+        data: result.data,
+      });
+    }
+
+    if (path === "/api/sync-status" && request.method === "GET") {
+      if (!(await isAdmin(request, kv, env))) {
+        return json({ error: "unauthorized" }, 401);
+      }
+      return json(await loadSyncStatus(kv));
     }
 
     if (path === "/api/backup") {
