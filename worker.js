@@ -263,6 +263,25 @@ const IMPORT_POLICY_MAP = {
   REJECT: "reject",
 };
 
+function normalizeRuleLine(line) {
+  let raw = String(line || "").trim();
+  if (!raw) return "";
+  if (raw === "---" || raw === "...") return "";
+  if (/^payload:\s*$/i.test(raw)) return "";
+  if (raw.startsWith("#") || raw.startsWith("//") || raw.startsWith(";")) return "";
+
+  // 兼容 Clash YAML 列表写法：- DOMAIN-SUFFIX,example.com 或 - 'DOMAIN-SUFFIX,example.com'
+  raw = raw.replace(/^-\s+/, "").trim();
+  if (
+    raw.length >= 2 &&
+    ((raw.startsWith('"') && raw.endsWith('"')) ||
+      (raw.startsWith("'") && raw.endsWith("'")))
+  ) {
+    raw = raw.slice(1, -1).trim();
+  }
+  return raw;
+}
+
 function parseRuleImport(text) {
   const result = { proxy: [], direct: [], reject: [], errors: [] };
 
@@ -271,9 +290,8 @@ function parseRuleImport(text) {
   const lines = text.split("\n");
 
   lines.forEach((line, idx) => {
-    const raw = line.trim();
+    const raw = normalizeRuleLine(line);
     if (!raw) return;
-    if (raw.startsWith("#") || raw.startsWith("//") || raw.startsWith(";")) return;
 
     const parts = raw.split(",").map((s) => s.trim());
     const type = parts[0] || "";
@@ -320,9 +338,8 @@ function mergeRules(existing, incoming) {
 }
 
 function parseRuleLine(line) {
-  const raw = line.trim();
+  const raw = normalizeRuleLine(line);
   if (!raw) return null;
-  if (raw.startsWith("#") || raw.startsWith("//") || raw.startsWith(";")) return null;
 
   const parts = raw.split(",").map((s) => s.trim());
   const type = parts[0] || "";
@@ -958,13 +975,26 @@ function groupPolicyFor(key){
   return null;
 }
 
+function normalizeRuleLine(line){
+  let raw=String(line||"").trim();
+  if(!raw) return "";
+  if(raw==="---"||raw==="...") return "";
+  if(/^payload:\\s*$/i.test(raw)) return "";
+  if(raw.startsWith("#")||raw.startsWith("//")||raw.startsWith(";")) return "";
+  raw=raw.replace(/^-\\s+/,"").trim();
+  if(raw.length>=2&&((raw.startsWith('"')&&raw.endsWith('"'))||(raw.startsWith("'")&&raw.endsWith("'")))){
+    raw=raw.slice(1,-1).trim();
+  }
+  return raw;
+}
+
 function parseGroupText(text,policy){
   const rules=[];
   const errors=[];
   const lines=text.split("\\n");
   lines.forEach((ln,i)=>{
-    const line=ln.trim();
-    if(!line||line.startsWith("#")||line.startsWith("//")||line.startsWith(";")) return;
+    const line=normalizeRuleLine(ln);
+    if(!line) return;
     const parts=line.split(",").map(s=>s.trim());
     const type=parts[0]||"";
     const value=parts[1]||"";
