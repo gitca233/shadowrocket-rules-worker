@@ -187,6 +187,47 @@ RULE-SET,https://你的域名/ss-direct.list,DIRECT
 RULE-SET,https://你的域名/ss-reject.list,REJECT
 ```
 
+### Clash 配置示例（mihomo 内核）
+
+Clash 不能像 Shadowrocket 那样把 `.list` 链接直接当订阅导入，需要在 Clash 配置里用 `rule-providers` 引用这些链接，并在 `rules` 中按组指定策略：
+
+```yaml
+rule-providers:
+  ss-proxy:
+    type: http
+    behavior: classical
+    format: text
+    url: https://你的域名/ss-proxy.list
+    path: ./ruleset/ss-proxy.list
+    interval: 86400
+  ss-direct:
+    type: http
+    behavior: classical
+    format: text
+    url: https://你的域名/ss-direct.list
+    path: ./ruleset/ss-direct.list
+    interval: 86400
+  ss-reject:
+    type: http
+    behavior: classical
+    format: text
+    url: https://你的域名/ss-reject.list
+    path: ./ruleset/ss-reject.list
+    interval: 86400
+
+rules:
+  - RULE-SET,ss-reject,REJECT
+  - RULE-SET,ss-direct,DIRECT
+  - RULE-SET,ss-proxy,PROXY
+  # ... 其他规则
+  - MATCH,DIRECT
+```
+
+- `behavior` 必须为 `classical`，`format` 必须为 `text`
+- 自定义后缀的规则组照此新增一个 `rule-provider` 和一条 `RULE-SET` 即可
+- 需要支持 `DOMAIN-WILDCARD` 的 mihomo 内核（Clash Verge Rev、ClashX Meta 等）；原版 Clash Premium / Clash for Windows 不识别该规则类型
+- 规则类型仅限本项目的 8 种，不含 `GEOSITE`、`MATCH`、`PROCESS-NAME` 等 Clash 专有类型
+
 ### 批量导入格式
 
 每行一条，策略 `PROXY` / `DIRECT` / `REJECT`，自动分配到对应组：
