@@ -836,7 +836,9 @@ textarea.txt{width:100%;font-family:ui-monospace,monospace;font-size:13px;border
 .url .urlrow{display:flex;align-items:center;gap:8px}
 .url .urlpath{font-family:ui-monospace,monospace;font-size:13px;margin-left:auto}
 .url button{flex-shrink:0;padding:4px 10px;font-size:12px}
-.status{min-height:22px;color:#087443}
+.status{position:fixed;left:50%;bottom:28px;transform:translateX(-50%) translateY(12px);z-index:100;max-width:min(560px,92vw);padding:10px 16px;border-radius:10px;background:#111827;color:#fff;font-size:14px;line-height:1.5;box-shadow:0 8px 30px rgba(0,0,0,.25);opacity:0;pointer-events:none;transition:opacity .2s,transform .2s;text-align:center}
+.status.show{opacity:1;transform:translateX(-50%) translateY(0)}
+.status.err{background:#b42318}
 .modal{position:fixed;inset:0;background:rgba(17,24,39,.45);display:flex;align-items:center;justify-content:center;z-index:50}
 .modal .inner{background:#fff;border-radius:14px;padding:20px;width:min(680px,92vw);box-shadow:0 10px 40px rgba(0,0,0,.2)}
 .layout{display:flex;gap:16px;align-items:flex-start}
@@ -895,7 +897,7 @@ textarea.txt{width:100%;font-family:ui-monospace,monospace;font-size:13px;border
 </div>
 </div>
 
-<div class="status" id="status"></div>
+<div class="status" id="status" role="status" aria-live="polite"></div>
 </div>
 
 <div class="modal" id="newGroupModal" style="display:none">
@@ -1429,6 +1431,16 @@ function slugConflict(suffix, excludeKey){
   return customGroups().some(g=>g.key!==excludeKey && g.suffix===suffix);
 }
 
+let statusTimer=null;
+function showStatus(msg,type){
+  const el=document.getElementById("status");
+  if(!el) return;
+  if(statusTimer){ clearTimeout(statusTimer); statusTimer=null; }
+  el.textContent=msg;
+  el.className="status show"+(type==="err"?" err":"");
+  statusTimer=setTimeout(()=>{ el.className="status"; statusTimer=null; },type==="err"?5000:2500);
+}
+
 async function save(){
   for(const group of GROUPS){
     if(group.key==="merge") continue;
@@ -1460,8 +1472,7 @@ async function save(){
   });
 
   data=await res.json();
-  document.getElementById("status").textContent="已保存";
-  setTimeout(()=>document.getElementById("status").textContent="",1800);
+  showStatus("已保存");
   render();
 }
 
@@ -1647,8 +1658,7 @@ async function delGroup(key){
   data.custom=customGroups().filter(g=>g.key!==key);
   activeTab="proxy";
   render();
-  const status=document.getElementById("status");
-  if(status) status.textContent="已删除该组，记得点「保存全部」生效";
+  showStatus("已删除该组，记得点「保存全部」生效");
 }
 
 async function load(){
@@ -1696,7 +1706,7 @@ document.getElementById("editModal").addEventListener("click",(event)=>{
 });
 
 load().catch(err=>{
-  document.getElementById("status").textContent=err.message;
+  showStatus(err.message,"err");
 });
 </script>
 </body>
