@@ -48,6 +48,25 @@ function sanitizeSuffix(value) {
     .slice(0, 32);
 }
 
+function ruleKey(rule) {
+  return rule.type + ":" + rule.value;
+}
+
+function dedupeRules(rules) {
+  const seen = new Set();
+  const result = [];
+
+  for (const rule of rules) {
+    const key = ruleKey(rule);
+    if (!seen.has(key)) {
+      seen.add(key);
+      result.push(rule);
+    }
+  }
+
+  return result;
+}
+
 function normalizeRules(data) {
   const result = structuredClone(DEFAULT_RULES);
 
@@ -62,19 +81,21 @@ function normalizeRules(data) {
     }
 
     if (Array.isArray(source.rules)) {
-      result[group].rules = source.rules
-        .filter(
-          (item) =>
-            item &&
-            typeof item === "object" &&
-            RULE_TYPE_SET.has(item.type) &&
-            typeof item.value === "string" &&
-            item.value.trim()
-        )
-        .map((item) => ({
-          type: item.type,
-          value: item.value.trim(),
-        }));
+      result[group].rules = dedupeRules(
+        source.rules
+          .filter(
+            (item) =>
+              item &&
+              typeof item === "object" &&
+              RULE_TYPE_SET.has(item.type) &&
+              typeof item.value === "string" &&
+              item.value.trim()
+          )
+          .map((item) => ({
+            type: item.type,
+            value: item.value.trim(),
+          }))
+      );
     }
 
     if (group === MERGE_KEY && Array.isArray(source.sources)) {
@@ -109,16 +130,18 @@ function normalizeRules(data) {
       };
 
       if (Array.isArray(item.rules)) {
-        custom.rules = item.rules
-          .filter(
-            (rule) =>
-              rule &&
-              typeof rule === "object" &&
-              RULE_TYPE_SET.has(rule.type) &&
-              typeof rule.value === "string" &&
-              rule.value.trim()
-          )
-          .map((rule) => ({ type: rule.type, value: rule.value.trim() }));
+        custom.rules = dedupeRules(
+          item.rules
+            .filter(
+              (rule) =>
+                rule &&
+                typeof rule === "object" &&
+                RULE_TYPE_SET.has(rule.type) &&
+                typeof rule.value === "string" &&
+                rule.value.trim()
+            )
+            .map((rule) => ({ type: rule.type, value: rule.value.trim() }))
+        );
       }
 
       if (type === MERGE_KEY && Array.isArray(item.sources)) {
@@ -362,10 +385,6 @@ function hashUrl(url) {
     h = Math.imul(h, 16777619);
   }
   return (h >>> 0).toString(16).padStart(8, "0");
-}
-
-function ruleKey(rule) {
-  return rule.type + ":" + rule.value;
 }
 
 function diffRules(oldRules, newRules) {
@@ -1417,6 +1436,11 @@ function addRule(group){
   const input=document.getElementById("value-"+group);
   const value=input.value.trim();
   if(!value) return;
+  if(cfg.rules.some(r=>r.type+":"+r.value===type+":"+value)){
+    input.value="";
+    showStatus("该规则已存在，已自动合并");
+    return;
+  }
   cfg.rules.push({type,value});
   input.value="";
   render();
